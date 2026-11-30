@@ -85,7 +85,7 @@ SELECT P.Provider_name, I.Name,
 FROM INVENTORY_BATCH IB
 JOIN PROVIDER P ON P.Provider_id = IB.Provider_id
 JOIN INGREDIENT I ON IB.Ingre_id = I.Ingre_id
-WHERE I.Name = :ingredient_name
+WHERE I.Name = ?
 GROUP BY P.Provider_id, P.Provider_name,
          I.Ingre_id, I.Name
 ORDER BY Avg_price ASC;
@@ -116,18 +116,19 @@ ORDER BY Margin_rate DESC;
 ------------------------------------------------------------------------
 -- Query 7: 재료 소비 속도로 재료 소진 시점 예측
 ------------------------------------------------------------------------
+/*
 SELECT S.Store_name, I.Name,
-       IB.Current_quantity,
-       SP.Reorder_point,
-       SO.AvgSpendPerDay,
-       TRUNC(SYSDATE) +
+       IB.Current_quantity, 
+       SP.Reorder_point, -- 재주문 기준점(개수) 
+       SO.AvgSpendPerDay, 
+       TRUNC(SYSDATE) + -- 오늘 날짜에 더한다(며칠 후) 
        CEIL(
-           GREATEST(IB.Current_quantity - SP.Reorder_point, 0)
-           / NULLIF(SO.AvgSpendPerDay, 0)
+           GREATEST(IB.Current_quantity - SP.Reorder_point, 0) 
+           / NULLIF(SO.AvgSpendPerDay, 0) -- 0으로 나누면 divisionbyzero error, null로 나누면 결과 null
        ) AS Expected_reorder_date
 FROM (
-    SELECT Store_id, Ingre_id,
-           SUM(Current_quantity) AS Current_quantity
+    SELECT Store_id, Ingre_id, 
+           SUM(Current_quantity) AS Current_quantity -- (가게 AND 재료) 현재량 
     FROM INVENTORY_BATCH
     GROUP BY Store_id, Ingre_id
 ) IB
@@ -135,7 +136,7 @@ JOIN STORE S ON S.Store_id = IB.Store_id
 JOIN INGREDIENT I ON I.Ingre_id = IB.Ingre_id
 JOIN SETS_POLICY_FOR SP ON SP.Store_id = IB.Store_id
                        AND SP.Ingre_id = IB.Ingre_id
-LEFT JOIN (
+LEFT JOIN ( -- 현재 재고는 있지만 최근 30일간 출고 기록이 없는 재료를 결과에 남김 
     SELECT B.Store_id, B.Ingre_id,
            SUM(SO.Quantity) / 30 AS AvgSpendPerDay
     FROM STOCK_OUT SO
@@ -147,6 +148,48 @@ LEFT JOIN (
      AND SO.Ingre_id = IB.Ingre_id
 WHERE S.Store_name = ?
 ORDER BY Expected_reorder_date ASC;
+*/
+WITH OUT_SUM AS ( 
+    SELECT BATCH_ID,
+           SUM(QUANTITY) AS TOTAL_OUT,
+           SUM(CASE
+               WHEN OCCURRED_AT >= TRUNC(SYSDATE) - 30 -- 현재로부터 30일 이내
+                AND OCCURRED_AT < TRUNC(SYSDATE) -- 현재 이전 조건을 만족하면 SUM에 넘김 
+               THEN QUANTITY ELSE 0 -- 범위를 벗어나면 0을 넘김
+           END) AS MONTH_OUT -- 한달간 소비량 
+    FROM STOCK_OUT
+    GROUP BY BATCH_ID -- BATCH_ID 별로 집계
+),
+STOCK AS (
+    SELECT IB.STORE_ID, IB.INGRE_ID,
+           SUM(IB.RECEIVED_QUANTITY -- 받은 수량에서 
+               - NVL(O.TOTAL_OUT, 0)) AS CURRENT_QTY, -- 판매기록이 NULL이면 0으로 바꿔서 뺌 - 현재량 
+           SUM(NVL(O.MONTH_OUT, 0)) / 30 AS DAILY_QTY -- 30동안 평균 소비량 
+    FROM INVENTORY_BATCH IB
+    LEFT JOIN OUT_SUM O ON O.BATCH_ID = IB.BATCH_ID -- 현재 재고는 있지만 최근 30일간 출고 기록이 없는 재료를 결과에 남김 
+    GROUP BY IB.STORE_ID, IB.INGRE_ID 
+)
+SELECT S.STORE_NAME, I.NAME, -- STORE S
+       B.CURRENT_QTY, -- STOCK B
+       P.PREORDER_POINT, -- SET_POLICY_FOR P
+       B.DAILY_QTY, -- STOCK B
+       CASE
+           WHEN B.CURRENT_QTY <= P.PREORDER_POINT -- 현재 수량이 재주문 수량보다 적으면
+           THEN TRUNC(SYSDATE) -- 현재 시간 리턴 
+           ELSE TRUNC(SYSDATE) 
+                + CEIL( -- 올림 
+                    (B.CURRENT_QTY - P.PREORDER_POINT)
+                    / NULLIF(B.DAILY_QTY, 0) -- 0으로 나누면 divisionbyzero error, null로 나누면 결과 null
+                )
+       END AS EXPECTED_REORDER_DATE
+FROM STOCK B
+JOIN STORE S ON S.STORE_ID = B.STORE_ID
+JOIN INGREDIENT I ON I.INGRE_ID = B.INGRE_ID
+LEFT JOIN SETS_POLICY_FOR P
+  ON P.STORE_ID = B.STORE_ID
+ AND P.INGRE_ID = B.INGRE_ID
+WHERE S.STORE_NAME = ?
+ORDER BY EXPECTED_REORDER_DATE ASC NULLS LAST;
 
 ------------------------------------------------------------------------
 -- Query 8:  Ingre_type별 검색(ex. 냉동제품 중 가장 많이 쓴) 
