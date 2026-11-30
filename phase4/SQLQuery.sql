@@ -1,11 +1,17 @@
 ------------------------------------------------------------------------
 -- Query 1: 재료 재고 확인(재료 이름과 가게 이름을 받아서)
 ------------------------------------------------------------------------
-SELECT S.Store_name, I.Name, 
-       SUM(IB.Current_quantity) AS Total_quantity
+SELECT S.Store_name, I.Name,
+       SUM(IB.Received_quantity)
+       - COALESCE(SUM(SO.Total_quantity), 0) AS Current_quantity
 FROM Inventory_batch IB
 JOIN Ingredient I ON IB.Ingre_id = I.Ingre_id
 JOIN Store S ON IB.Store_id = S.Store_id
+LEFT JOIN (
+    SELECT Batch_id, SUM(Quantity) AS Total_quantity
+    FROM STOCK_OUT
+    GROUP BY Batch_id
+) SO ON SO.Batch_id = IB.Batch_id
 WHERE S.Store_name = ?
 AND I.Name = ?
 GROUP BY S.Store_name, I.Name;
@@ -13,15 +19,20 @@ GROUP BY S.Store_name, I.Name;
 ------------------------------------------------------------------------
 -- Query 2: 어떤 가게의 메뉴별 매출 확인(가게 이름, 판매 날짜를 받아서)
 ------------------------------------------------------------------------
-SELECT TRUNC(SA.Sales_date) AS Sales_date,
-       SA.Recipe_name,
-       SUM(SA.Sold_quantity * SA.Sale_unit_price) AS Sales_amount
+SELECT S.STORE_NAME,
+       SA.RECIPE_NAME,
+       SUM(SA.SOLD_QUANTITY) AS SOLD_QUANTITY,
+       SUM(
+           SA.SOLD_QUANTITY * SA.SALE_UNIT_PRICE
+       ) AS SALES_AMOUNT
 FROM SALE SA
-JOIN STORE S ON S.Store_id = SA.Store_id
-WHERE S.Store_name = ?
-AND TRUNC(SA.Sales_date) = TO_DATE(?, 'YYYYMMDD')
-GROUP BY TRUNC(SA.Sales_date), SA.Recipe_name
-ORDER BY Sales_amount DESC;
+JOIN STORE S
+  ON S.STORE_ID = SA.STORE_ID
+WHERE S.STORE_NAME = :store_name
+  AND SA.SALES_DATE >= TO_DATE(:start_date, 'YYYY-MM-DD')
+  AND SA.SALES_DATE <  TO_DATE(:end_date, 'YYYY-MM-DD') + 1
+GROUP BY S.STORE_ID, S.STORE_NAME, SA.RECIPE_NAME
+ORDER BY SALES_AMOUNT DESC, SA.RECIPE_NAME;
 
 ------------------------------------------------------------------------
 -- Query 3: 최근 일주일 자주 사용, 많이 사용한 재료 조회
@@ -37,7 +48,7 @@ JOIN INGREDIENT I ON I.Ingre_id = IB.Ingre_id
 WHERE S.Store_name = ?
 AND SO.Occurred_at >= TRUNC(SYSDATE) - 7
 AND SO.Occurred_at < TRUNC(SYSDATE)
-AND SO.Out_type = 'SALE'
+AND SO.Out_type = 'USAGE'
 GROUP BY S.Store_id, S.Store_name,
          I.Ingre_id, I.Name, I.Base_unit
 ORDER BY Usage_count DESC;
@@ -67,11 +78,14 @@ ORDER BY Waste_quantity DESC;
 SELECT P.Provider_name, I.Name,
        MIN(IB.Unit_price) AS Min_price,
        MAX(IB.Unit_price) AS Max_price,
-       AVG(IB.Unit_price) AS Avg_price
+       AVG(IB.Unit_price) AS Avg_price,
+       MAX(IB.Unit_price) KEEP (
+           DENSE_RANK LAST ORDER BY IB.Received_at
+       ) AS Last_price
 FROM INVENTORY_BATCH IB
 JOIN PROVIDER P ON P.Provider_id = IB.Provider_id
 JOIN INGREDIENT I ON IB.Ingre_id = I.Ingre_id
-WHERE I.Name = ?
+WHERE I.Name = :ingredient_name
 GROUP BY P.Provider_id, P.Provider_name,
          I.Ingre_id, I.Name
 ORDER BY Avg_price ASC;
